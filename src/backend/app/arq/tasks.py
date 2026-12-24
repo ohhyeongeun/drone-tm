@@ -1245,6 +1245,63 @@ async def delete_invalid_images(
     return result
 
 
+async def delete_task_images(
+    ctx: dict[Any, Any],
+    project_id: str,
+    task_id: str,
+    **_kwargs: Any,
+) -> dict[str, Any]:
+    """Background task to delete a task's images and return it to FULLY_FLOWN."""
+    job_id = ctx.get("job_id", "unknown")
+    log.info(f"Starting delete_task_images (Job ID: {job_id}): task={task_id}")
+
+    db_pool = ctx.get("db_pool")
+    if not db_pool:
+        raise RuntimeError("Database pool not initialized in ARQ context")
+
+    # Share the move lock: a move running alongside would copy files into the
+    # task folder after their rows are gone.
+    redis: ArqRedis = ctx["redis"]
+    lock_key = f"lock:move-task:{task_id}"
+    lock_token = uuid.uuid4().hex
+    if not await redis.set(lock_key, lock_token, nx=True, px=_MOVE_LOCK_TTL_MS):
+        log.info(f"Task {task_id} imagery is being moved; retrying delete later")
+        raise Retry(defer=60)
+
+    pid, tid = UUID(project_id), UUID(task_id)
+    try:
+        async with db_pool.connection() as conn:
+            # Processing may have started since the request was accepted.
+            blocker = await ImageClassifier.get_task_imagery_delete_blocker(
+                conn, pid, tid
+            )
+            if blocker:
+                raise RuntimeError(f"Task {task_id} imagery not deleted: {blocker}")
+
+            # Commit the state first, so processing can't start mid-delete.
+            for state in State.imagery_present_states():
+                if state is State.IMAGE_PROCESSING_STARTED:
+                    continue
+                if await task_logic.update_task_state_system(
+                    conn,
+                    pid,
+                    tid,
+                    "Task imagery deleted",
+                    state,
+                    State.FULLY_FLOWN,
+                    timestamp(),
+                ):
+                    break
+            await conn.commit()
+
+            result = await ImageClassifier.delete_task_images(conn, pid, tid)
+    finally:
+        await redis.eval(_LOCK_RELEASE_LUA, 1, lock_key, lock_token)
+
+    _retry_on_partial_cleanup(result)
+    return result
+
+
 async def process_project_task_metrics(
     ctx: dict[Any, Any], project_id: str, **_kwargs: Any
 ) -> dict[str, Any]:
@@ -2145,6 +2202,7 @@ class WorkerSettings:
         move_task_images_for_processing,
         delete_batch_images,
         delete_invalid_images,
+        delete_task_images,
         process_project_task_metrics,
         download_and_upload_dem,
         download_and_upload_glo30_dem,

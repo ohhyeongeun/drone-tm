@@ -10,7 +10,7 @@ from typing import Any, Literal
 import cv2
 import numpy as np
 from app.config import settings
-from app.db.enums import ImageStatus, is_thermal
+from app.db.enums import ImageStatus, State, is_thermal
 from app.images.exif_values import (
     drone_metadata,
     resolve_gimbal_pitch,
@@ -1697,6 +1697,105 @@ class ImageClassifier:
             "project_id": str(project_id),
             "deleted_count": deleted_count,
             "deleted_s3_count": deleted_s3_count,
+        }
+
+    @staticmethod
+    async def get_task_imagery_delete_blocker(
+        db: Connection,
+        project_id: uuid.UUID,
+        task_id: uuid.UUID,
+    ) -> str | None:
+        """Why this task's imagery can't be deleted right now, or None if it can."""
+        async with db.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT
+                    p.image_processing_status::text AS project_status,
+                    (
+                        SELECT te.state::text
+                        FROM task_events te
+                        WHERE te.task_id = t.id
+                        ORDER BY te.created_at DESC
+                        LIMIT 1
+                    ) AS task_state
+                FROM tasks t
+                JOIN projects p ON p.id = t.project_id
+                WHERE t.id = %(task_id)s AND t.project_id = %(project_id)s
+                """,
+                {"task_id": str(task_id), "project_id": str(project_id)},
+            )
+            row = await cur.fetchone()
+
+        if not row:
+            raise ValueError(f"Task {task_id} not found in project {project_id}")
+        if row["task_state"] == State.IMAGE_PROCESSING_STARTED.name:
+            return "Imagery for this task is being processed"
+        if row["project_status"] == "PROCESSING":
+            return "Imagery for this project is being processed"
+        return None
+
+    @staticmethod
+    async def delete_task_images(
+        db: Connection,
+        project_id: uuid.UUID,
+        task_id: uuid.UUID,
+    ) -> dict:
+        """Delete every image linked to a task, so it can be uploaded from scratch.
+
+        The task must already be out of the imagery states (see the ARQ job), so
+        processing can't start on a half-deleted set. ODM outputs are kept.
+
+        Duplicates of the deleted images go too: upload dedup matches any row with
+        the same hash, so a leftover duplicate would block the re-upload.
+        """
+        # FOR UPDATE: see delete_invalid_images.
+        async with db.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT id, s3_key, thumbnail_url, status
+                FROM project_images
+                WHERE project_id = %(project_id)s
+                AND (
+                    task_id = %(task_id)s
+                    OR (
+                        status = %(duplicate)s
+                        AND hash_md5 IN (
+                            SELECT hash_md5
+                            FROM project_images
+                            WHERE project_id = %(project_id)s
+                            AND task_id = %(task_id)s
+                        )
+                    )
+                )
+                FOR UPDATE
+                """,
+                {
+                    "project_id": str(project_id),
+                    "task_id": str(task_id),
+                    "duplicate": ImageStatus.DUPLICATE.value,
+                },
+            )
+            rows = await cur.fetchall()
+
+        (
+            deleted_count,
+            failed_count,
+            deleted_s3_count,
+        ) = await ImageClassifier._delete_images(db, rows)
+
+        log.info(
+            f"Deleted {deleted_count} images and {deleted_s3_count} S3 objects "
+            f"from task {task_id} in project {project_id}"
+        )
+        if failed_count:
+            log.error(f"Task {task_id}: {failed_count} image(s) kept, S3 failures")
+
+        return {
+            "message": "Task images deleted",
+            "task_id": str(task_id),
+            "deleted_count": deleted_count,
+            "deleted_s3_count": deleted_s3_count,
+            "failed_count": failed_count,
         }
 
     @staticmethod

@@ -578,6 +578,63 @@ async def delete_invalid_images(
     }
 
 
+@router.delete(
+    "/{project_id}/tasks/{task_id}/imagery/",
+    tags=["Image Classification"],
+    status_code=HTTPStatus.ACCEPTED,
+)
+async def delete_task_images(
+    task_id: UUID,
+    db: Annotated[Connection, Depends(database.get_db)],
+    redis: Annotated[ArqRedis, Depends(get_redis_pool)],
+    project: Annotated[
+        project_schemas.DbProject,
+        Depends(
+            check_permissions(
+                IsSuperUser() | IsProjectCreator(),
+                get_obj=project_deps.get_project_by_id,
+            )
+        ),
+    ],
+):
+    """Queue deletion of all images in a task, returning it to FULLY_FLOWN.
+
+    Existing ODM outputs are kept. Rejected while the imagery is processing.
+    """
+    try:
+        blocker = await ImageClassifier.get_task_imagery_delete_blocker(
+            db, project.id, task_id
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=str(e))
+    if blocker:
+        raise HTTPException(status_code=HTTPStatus.CONFLICT, detail=blocker)
+
+    job_id = f"delete-task-images:{task_id}"
+    # A finished run lingers only as a result key, which would block a new one.
+    await redis.delete(result_key_prefix + job_id)
+    job = await redis.enqueue_job(
+        "delete_task_images",
+        str(project.id),
+        str(task_id),
+        _queue_name="default_queue",
+        _job_id=job_id,
+    )
+    if job is None:
+        raise HTTPException(
+            status_code=HTTPStatus.CONFLICT,
+            detail="Imagery deletion is already running for this task",
+        )
+
+    log.info(f"Queued imagery deletion job: {job.job_id} for task: {task_id}")
+
+    return {
+        "message": "Task imagery deletion started",
+        "job_id": job.job_id,
+        "task_id": str(task_id),
+    }
+
+
 # ─── Project-level (task-centric) endpoints ──────────────────────────────────
 
 
