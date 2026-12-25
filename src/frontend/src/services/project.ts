@@ -24,6 +24,14 @@ export const manualOverrideTaskState = (payload: {
   );
 };
 
+export const deleteTaskImageryAndReset = (payload: {
+  projectId: string;
+  taskId: string;
+}) => {
+  const { projectId, taskId } = payload;
+  return authenticated(api).delete(`/tasks/${projectId}/${taskId}/imagery`);
+};
+
 export const getRequestedTasks = () => authenticated(api).get("/tasks/requested_tasks/pending");
 
 export const processAllImagery = (data: Record<string, any>) => {

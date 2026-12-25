@@ -6,8 +6,13 @@ from app.db import database
 from app.db.enums import HTTPStatus
 from app.projects import project_deps, project_schemas
 from app.tasks import task_logic, task_schemas
-from app.users.user_deps import login_required
-from app.users.user_schemas import AuthUser
+from app.users.permissions import (
+    IsProjectCreator,
+    IsSuperUser,
+    check_permissions,
+)
+from app.users.user_deps import login_dependency, login_required
+from app.users.user_schemas import AuthUser, DbUser
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from psycopg import Connection
 from psycopg.rows import dict_row
@@ -154,4 +159,36 @@ async def manual_override_task_state(
         actor_user_id=user_data.id,
         actor_name=user_data.name,
         updated_at=payload.updated_at or datetime.now(timezone.utc),
+    )
+
+
+@router.delete("/{project_id}/{task_id}/imagery")
+async def delete_task_imagery(
+    db: Annotated[Connection, Depends(database.get_db)],
+    project_id: str,
+    task_id: uuid.UUID,
+    user_data: Annotated[DbUser, Depends(login_dependency)],
+    project: Annotated[
+        project_schemas.DbProject,
+        Depends(
+            check_permissions(
+                IsSuperUser() | IsProjectCreator(),
+                get_obj=project_deps.get_project_by_id,
+            )
+        ),
+    ],
+):
+    """Delete uploaded imagery and ODM outputs for a task and reset to FULLY_FLOWN.
+
+    Restricted to the project creator and admins (superusers). Does not block
+    while processing is in progress; ScaleODM job cancellation is out of scope
+    for v1.
+    """
+    return await task_logic.reset_task_imagery_and_outputs(
+        db=db,
+        project_id=project.id,
+        task_id=task_id,
+        actor_user_id=user_data.id,
+        actor_name=user_data.name,
+        updated_at=datetime.now(timezone.utc),
     )
