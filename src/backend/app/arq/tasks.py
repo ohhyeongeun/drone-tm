@@ -1251,7 +1251,7 @@ async def delete_task_images(
     task_id: str,
     **_kwargs: Any,
 ) -> dict[str, Any]:
-    """Background task to delete a task's images and return it to FULLY_FLOWN."""
+    """Background task to delete a task's images and ODM output, back to FULLY_FLOWN."""
     job_id = ctx.get("job_id", "unknown")
     log.info(f"Starting delete_task_images (Job ID: {job_id}): task={task_id}")
 
@@ -1271,17 +1271,9 @@ async def delete_task_images(
     pid, tid = UUID(project_id), UUID(task_id)
     try:
         async with db_pool.connection() as conn:
-            # Processing may have started since the request was accepted.
-            blocker = await ImageClassifier.get_task_imagery_delete_blocker(
-                conn, pid, tid
-            )
-            if blocker:
-                raise RuntimeError(f"Task {task_id} imagery not deleted: {blocker}")
-
             # Commit the state first, so processing can't start mid-delete.
+            # A run already in progress is left to fail without its images.
             for state in State.imagery_present_states():
-                if state is State.IMAGE_PROCESSING_STARTED:
-                    continue
                 if await task_logic.update_task_state_system(
                     conn,
                     pid,

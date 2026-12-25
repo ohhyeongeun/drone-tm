@@ -597,18 +597,15 @@ async def delete_task_images(
         ),
     ],
 ):
-    """Queue deletion of all images in a task, returning it to FULLY_FLOWN.
+    """Queue deletion of all images and ODM output of a task, back to FULLY_FLOWN.
 
-    Existing ODM outputs are kept. Rejected while the imagery is processing.
+    Not undoable. An ODM run in progress for the task is not cancelled.
     """
-    try:
-        blocker = await ImageClassifier.get_task_imagery_delete_blocker(
-            db, project.id, task_id
+    if not await ImageClassifier.task_exists(db, project.id, task_id):
+        raise HTTPException(
+            status_code=HTTPStatus.NOT_FOUND,
+            detail=f"Task {task_id} not found in project {project.id}",
         )
-    except ValueError as e:
-        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=str(e))
-    if blocker:
-        raise HTTPException(status_code=HTTPStatus.CONFLICT, detail=blocker)
 
     job_id = f"delete-task-images:{task_id}"
     # A finished run lingers only as a result key, which would block a new one.

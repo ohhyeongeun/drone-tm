@@ -8,8 +8,9 @@ from app.arq.tasks import get_redis_pool
 from app.config import settings
 from app.db.enums import UserRole
 from app.images.image_logic import check_duplicate_image
+from app.projects import project_logic
 from app.s3 import check_file_exists
-from app.users.user_deps import login_dependency
+from app.users.user_deps import login_dependency, login_required
 from app.users.user_schemas import AuthUser
 from arq import Retry
 from shapely import wkb as wkblib
@@ -58,6 +59,33 @@ async def _add_image(
     return key, md5
 
 
+def _add_task_object(project_id, task_id, path) -> str:
+    """Put an object in a task's S3 folder, such as ODM output."""
+    key = f"projects/{project_id}/{task_id}/{path}"
+    _upload_test_object(key, path.encode())
+    return key
+
+
+async def _set_odm_run(db, task_id, odm_uuid) -> None:
+    """Mark the task as holding ODM output and an ODM run."""
+    async with db.cursor() as cur:
+        await cur.execute(
+            "UPDATE tasks SET assets_url = 'odm/', odm_task_uuid = %s WHERE id = %s",
+            (odm_uuid, task_id),
+        )
+    await db.commit()
+
+
+async def _odm_fields(db, task_id):
+    async with db.cursor() as cur:
+        await cur.execute(
+            "SELECT assets_url, odm_task_uuid FROM tasks WHERE id = %s", (task_id,)
+        )
+        row = await cur.fetchone()
+    await db.commit()
+    return row
+
+
 async def _state_and_filenames(db, project_id, task_id):
     async with db.cursor() as cur:
         await cur.execute(
@@ -86,32 +114,47 @@ async def test_job_deletes_only_this_tasks_images(
     other_key, _ = await _add_image(db, pid, uid, "other", task_id=other)
     await _add_image(db, pid, uid, "unmatched", status="unmatched")
 
-    await arq_tasks.delete_task_images(arq_test_ctx, str(pid), str(task))
+    ortho = _add_task_object(pid, task, "odm/odm_orthophoto/odm_orthophoto.tif")
+    leftover = _add_task_object(pid, task, "images/abcd1234_lost.jpg")
+    other_ortho = _add_task_object(pid, other, "odm/odm_orthophoto/odm_orthophoto.tif")
+    await _set_odm_run(db, task, str(uuid.uuid4()))
+
+    result = await arq_tasks.delete_task_images(arq_test_ctx, str(pid), str(task))
 
     state, names = await _state_and_filenames(db, pid, task)
     assert state == "FULLY_FLOWN"
     assert names == {"other.jpg", "unmatched.jpg"}
     assert not check_file_exists(settings.S3_BUCKET_NAME, key)
     assert check_file_exists(settings.S3_BUCKET_NAME, other_key)
+    # ODM output and stray processing copies go with the images.
+    assert not check_file_exists(settings.S3_BUCKET_NAME, ortho)
+    assert not check_file_exists(settings.S3_BUCKET_NAME, leftover)
+    assert check_file_exists(settings.S3_BUCKET_NAME, other_ortho)
+    assert await _odm_fields(db, task) == (None, None)
+    assert result["deleted_output_count"] == 2
     # The same photo can be uploaded again without being flagged as a duplicate.
     assert await check_duplicate_image(db, pid, md5) is None
 
 
 @pytest.mark.asyncio
-async def test_job_keeps_images_when_processing_started_after_request(
+async def test_job_deletes_while_processing(
     db, arq_test_ctx, create_test_project, auth_user
 ):
     pid, uid = uuid.UUID(create_test_project), auth_user.id
     task = await _add_task(db, pid, uid, "IMAGE_PROCESSING_STARTED")
     await _add_image(db, pid, uid, "mine", task_id=task)
+    await _set_odm_run(db, task, str(uuid.uuid4()))
 
-    with pytest.raises(RuntimeError, match="being processed"):
-        await arq_tasks.delete_task_images(arq_test_ctx, str(pid), str(task))
+    await arq_tasks.delete_task_images(arq_test_ctx, str(pid), str(task))
 
-    assert await _state_and_filenames(db, pid, task) == (
-        "IMAGE_PROCESSING_STARTED",
-        {"mine.jpg"},
-    )
+    assert await _state_and_filenames(db, pid, task) == ("FULLY_FLOWN", set())
+    assert await _odm_fields(db, task) == (None, None)
+
+    # Output of the cancelled-out run landing late doesn't finish the task.
+    _add_task_object(pid, task, "odm/odm_orthophoto/odm_orthophoto.tif")
+    reconciled = await project_logic.reconcile_finished_task_odm_outputs(db, pid)
+    assert reconciled["reconciled"] == 0
+    assert (await _state_and_filenames(db, pid, task))[0] == "FULLY_FLOWN"
 
 
 @pytest.mark.asyncio
@@ -168,7 +211,7 @@ async def test_route_queues_once(
 
 
 @pytest.mark.asyncio
-async def test_route_rejects_processing_and_unknown_tasks(
+async def test_route_accepts_processing_and_rejects_unknown_tasks(
     app, client, db, arq_test_redis, create_test_project, auth_user
 ):
     app.dependency_overrides[get_redis_pool] = lambda: arq_test_redis
@@ -177,8 +220,42 @@ async def test_route_rejects_processing_and_unknown_tasks(
     )
     base = f"/api/projects/{create_test_project}/tasks"
 
-    assert (await client.delete(f"{base}/{task}/imagery/")).status_code == 409
+    assert (await client.delete(f"{base}/{task}/imagery/")).status_code == 202
     assert (await client.delete(f"{base}/{uuid.uuid4()}/imagery/")).status_code == 404
+
+
+def _as_user(app, user_id, *, is_superuser):
+    user = AuthUser(
+        id=user_id,
+        email="someone@hotosm.org",
+        name="someone",
+        profile_img="",
+        role=UserRole.PROJECT_CREATOR.name,
+        is_superuser=is_superuser,
+    )
+    app.dependency_overrides[login_dependency] = lambda: user
+    app.dependency_overrides[login_required] = lambda: user
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_creator", [True, False])
+async def test_route_allowed_for_creator_and_superuser(
+    app, client, db, arq_test_redis, create_test_project, auth_user, as_creator
+):
+    app.dependency_overrides[get_redis_pool] = lambda: arq_test_redis
+    task = await _add_task(db, create_test_project, auth_user.id, "HAS_IMAGERY")
+    if as_creator:
+        # The project's creator, without superuser rights.
+        _as_user(app, auth_user.id, is_superuser=False)
+    else:
+        # A superuser who didn't create the project.
+        _as_user(app, "999000111222333555", is_superuser=True)
+
+    response = await client.delete(
+        f"/api/projects/{create_test_project}/tasks/{task}/imagery/"
+    )
+
+    assert response.status_code == 202
 
 
 @pytest.mark.asyncio

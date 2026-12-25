@@ -10,7 +10,7 @@ from typing import Any, Literal
 import cv2
 import numpy as np
 from app.config import settings
-from app.db.enums import ImageStatus, State, is_thermal
+from app.db.enums import ImageStatus, is_thermal
 from app.images.exif_values import (
     drone_metadata,
     resolve_gimbal_pitch,
@@ -23,6 +23,7 @@ from app.images.solar_position import (
 from app.s3 import (
     delete_objects,
     get_obj_from_bucket,
+    list_objects_from_bucket,
     maybe_presign_s3_key,
     move_file_within_bucket,
     s3_object_exists,
@@ -1700,39 +1701,18 @@ class ImageClassifier:
         }
 
     @staticmethod
-    async def get_task_imagery_delete_blocker(
+    async def task_exists(
         db: Connection,
         project_id: uuid.UUID,
         task_id: uuid.UUID,
-    ) -> str | None:
-        """Why this task's imagery can't be deleted right now, or None if it can."""
-        async with db.cursor(row_factory=dict_row) as cur:
+    ) -> bool:
+        """Whether the task belongs to the project."""
+        async with db.cursor() as cur:
             await cur.execute(
-                """
-                SELECT
-                    p.image_processing_status::text AS project_status,
-                    (
-                        SELECT te.state::text
-                        FROM task_events te
-                        WHERE te.task_id = t.id
-                        ORDER BY te.created_at DESC
-                        LIMIT 1
-                    ) AS task_state
-                FROM tasks t
-                JOIN projects p ON p.id = t.project_id
-                WHERE t.id = %(task_id)s AND t.project_id = %(project_id)s
-                """,
+                "SELECT 1 FROM tasks WHERE id = %(task_id)s AND project_id = %(project_id)s",
                 {"task_id": str(task_id), "project_id": str(project_id)},
             )
-            row = await cur.fetchone()
-
-        if not row:
-            raise ValueError(f"Task {task_id} not found in project {project_id}")
-        if row["task_state"] == State.IMAGE_PROCESSING_STARTED.name:
-            return "Imagery for this task is being processed"
-        if row["project_status"] == "PROCESSING":
-            return "Imagery for this project is being processed"
-        return None
+            return await cur.fetchone() is not None
 
     @staticmethod
     async def delete_task_images(
@@ -1740,14 +1720,27 @@ class ImageClassifier:
         project_id: uuid.UUID,
         task_id: uuid.UUID,
     ) -> dict:
-        """Delete every image linked to a task, so it can be uploaded from scratch.
+        """Delete every image and ODM output of a task, so it can start from scratch.
 
-        The task must already be out of the imagery states (see the ARQ job), so
-        processing can't start on a half-deleted set. ODM outputs are kept.
+        The caller moves the task back to FULLY_FLOWN first. Any ODM run still
+        going for the task is not cancelled: it fails once its input is gone, or
+        its late output is ignored because the task's run id is cleared here.
 
         Duplicates of the deleted images go too: upload dedup matches any row with
         the same hash, so a leftover duplicate would block the re-upload.
         """
+        # Detach the task from its outputs and any ODM run before deleting them.
+        async with db.cursor() as cur:
+            await cur.execute(
+                """
+                UPDATE tasks
+                SET assets_url = NULL, odm_task_uuid = NULL, odm_endpoint_used = NULL
+                WHERE id = %(task_id)s AND project_id = %(project_id)s
+                """,
+                {"task_id": str(task_id), "project_id": str(project_id)},
+            )
+        await db.commit()
+
         # FOR UPDATE: see delete_invalid_images.
         async with db.cursor(row_factory=dict_row) as cur:
             await cur.execute(
@@ -1783,20 +1776,49 @@ class ImageClassifier:
             deleted_s3_count,
         ) = await ImageClassifier._delete_images(db, rows)
 
+        # Sweep the task folders too: ODM output, plus any processing copies of
+        # images that no longer have a row.
+        deleted_output_count = 0
+        failed_output_count = 0
+        for folder in ("images", "odm"):
+            deleted, failed = await run_in_threadpool(
+                ImageClassifier._delete_prefix,
+                f"projects/{project_id}/{task_id}/{folder}/",
+            )
+            deleted_output_count += deleted
+            failed_output_count += failed
+
         log.info(
-            f"Deleted {deleted_count} images and {deleted_s3_count} S3 objects "
-            f"from task {task_id} in project {project_id}"
+            f"Deleted {deleted_count} images, {deleted_s3_count} image objects and "
+            f"{deleted_output_count} task folder objects from task {task_id} "
+            f"in project {project_id}"
         )
-        if failed_count:
-            log.error(f"Task {task_id}: {failed_count} image(s) kept, S3 failures")
+        if failed_count or failed_output_count:
+            log.error(
+                f"Task {task_id}: {failed_count} image(s) and {failed_output_count} "
+                f"task folder object(s) kept after S3 failures"
+            )
 
         return {
             "message": "Task images deleted",
             "task_id": str(task_id),
             "deleted_count": deleted_count,
             "deleted_s3_count": deleted_s3_count,
-            "failed_count": failed_count,
+            "deleted_output_count": deleted_output_count,
+            # Retried by the job, like failed image deletes.
+            "failed_count": failed_count + failed_output_count,
         }
+
+    @staticmethod
+    def _delete_prefix(prefix: str) -> tuple[int, int]:
+        """Delete every object under an S3 prefix. Returns (deleted, failed)."""
+        keys = [
+            obj.object_name
+            for obj in list_objects_from_bucket(settings.S3_BUCKET_NAME, prefix)
+            if not obj.is_dir
+        ]
+        failed = delete_objects(settings.S3_BUCKET_NAME, keys)
+        return len(keys) - len(failed), len(failed)
 
     @staticmethod
     async def get_task_pending_transfer_count(
