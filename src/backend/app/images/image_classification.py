@@ -10,7 +10,7 @@ from typing import Any, Literal
 import cv2
 import numpy as np
 from app.config import settings
-from app.db.enums import ImageStatus, is_thermal
+from app.db.enums import ImageStatus, State, is_thermal
 from app.images.exif_values import (
     drone_metadata,
     resolve_gimbal_pitch,
@@ -22,6 +22,7 @@ from app.images.solar_position import (
 )
 from app.s3 import (
     delete_objects,
+    delete_objects_by_prefix,
     get_obj_from_bucket,
     maybe_presign_s3_key,
     move_file_within_bucket,
@@ -1578,6 +1579,99 @@ class ImageClassifier:
             "deleted_count": deleted_count,
             "deleted_s3_count": deleted_s3_count,
             "failed_count": failed_count,
+        }
+
+    @staticmethod
+    async def delete_task_imagery(
+        db: Connection,
+        project_id: uuid.UUID,
+        task_id: uuid.UUID,
+        actor_user_id: str,
+    ) -> dict:
+        """Delete a task's imagery and ODM outputs, then reset it to FULLY_FLOWN.
+
+        Not blocked while processing runs: the running job fails instead.
+        If an image object can't be deleted, the task is left as it was.
+        """
+        params = {"task_id": str(task_id), "project_id": str(project_id)}
+        async with db.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                "SELECT id FROM tasks WHERE id = %(task_id)s AND project_id = %(project_id)s",
+                params,
+            )
+            if not await cur.fetchone():
+                raise ValueError(f"Task {task_id} not found in project {project_id}")
+
+            # Duplicates share the task images' hash, and upload dedup would
+            # otherwise reject the same photos when they're uploaded again.
+            await cur.execute(
+                """
+                SELECT id, s3_key, thumbnail_url, status
+                FROM project_images
+                WHERE project_id = %(project_id)s
+                AND (
+                    task_id = %(task_id)s
+                    OR (
+                        status = %(duplicate)s
+                        AND hash_md5 IN (
+                            SELECT hash_md5 FROM project_images
+                            WHERE project_id = %(project_id)s AND task_id = %(task_id)s
+                        )
+                    )
+                )
+                """,
+                {**params, "duplicate": ImageStatus.DUPLICATE.value},
+            )
+            rows = await cur.fetchall()
+
+        deleted_count, failed_count, _ = await ImageClassifier._delete_images(db, rows)
+        if failed_count:
+            raise RuntimeError(
+                f"Failed to delete {failed_count} image(s) in task {task_id}; "
+                "task was not reset"
+            )
+
+        deleted_odm_count = await run_in_threadpool(
+            delete_objects_by_prefix,
+            settings.S3_BUCKET_NAME,
+            f"projects/{project_id}/{task_id}/odm/",
+        )
+
+        async with db.cursor() as cur:
+            await cur.execute(
+                """
+                UPDATE tasks
+                SET total_image_uploaded = 0,
+                    assets_url = NULL,
+                    odm_task_uuid = NULL,
+                    odm_endpoint_used = NULL
+                WHERE id = %(task_id)s AND project_id = %(project_id)s
+                """,
+                params,
+            )
+            await cur.execute(
+                """
+                INSERT INTO task_events
+                    (event_id, project_id, task_id, user_id, state,
+                     comment, updated_at, created_at)
+                VALUES
+                    (gen_random_uuid(), %(project_id)s, %(task_id)s,
+                     %(user_id)s, %(state)s, %(comment)s, now(), now())
+                """,
+                {
+                    **params,
+                    "user_id": str(actor_user_id),
+                    "state": State.FULLY_FLOWN.name,
+                    "comment": "Task imagery deleted to start again",
+                },
+            )
+        await db.commit()
+
+        return {
+            "task_id": str(task_id),
+            "deleted_count": deleted_count,
+            "deleted_odm_count": deleted_odm_count,
+            "state": State.FULLY_FLOWN.name,
         }
 
     @staticmethod
