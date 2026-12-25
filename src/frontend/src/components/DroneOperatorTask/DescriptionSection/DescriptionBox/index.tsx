@@ -17,12 +17,13 @@ import QuestionBox from "../QuestionBox";
 import UploadsInformation from "../UploadsInformation";
 import ProgressBar from "./ProgressBar";
 import ManualOverrideSection from "./ManualOverrideSection";
+import DeleteTaskImagerySection from "./DeleteTaskImagerySection";
 
 const DescriptionBox = () => {
   const dispatch = useDispatch();
   const queryClient = useQueryClient();
   const [flyable, setFlyable] = useState("yes");
-  const { taskId, projectId, projectSlug, taskData, isThermal } = useTaskParams();
+  const { taskId, projectId, projectSlug, taskData, taskIndex, isThermal } = useTaskParams();
   const waypointMode = useTypedSelector((state) => state.droneOperatorTask.waypointMode);
   const uploadProgress = useTypedSelector((state) => state.droneOperatorTask.uploadProgress);
   const storedDroneModel = useTypedSelector((state) => state.droneOperatorTask.droneModel);
@@ -337,6 +338,13 @@ const DescriptionBox = () => {
         projectId={projectId || ""}
         taskId={taskId || ""}
         currentState={taskAssetsInformation?.state}
+      />
+
+      <DeleteTaskImagerySection
+        projectSlug={projectSlug || ""}
+        projectId={projectId || ""}
+        taskId={taskId || ""}
+        taskIndex={taskIndex || ""}
       />
     </>
   );

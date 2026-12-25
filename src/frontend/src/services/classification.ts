@@ -423,6 +423,23 @@ export const deleteInvalidImages = async (
   return response.data;
 };
 
+/**
+ * Delete all images and processing outputs of a task, returning it to FULLY_FLOWN
+ */
+export const deleteTaskImagery = async (
+  projectId: string,
+  taskId: string,
+): Promise<{
+  message: string;
+  job_id: string;
+  task_id: string;
+}> => {
+  const response = await authenticated(api).delete(
+    `/projects/${projectId}/tasks/${taskId}/imagery/`,
+  );
+  return response.data;
+};
+
 export interface FlightGapDetectionData {
   task_id: string;
   message: string;
