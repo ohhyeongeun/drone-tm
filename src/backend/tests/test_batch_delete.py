@@ -7,6 +7,7 @@ from app.arq.tasks import get_redis_pool
 from app.config import settings
 from app.db.enums import UserRole
 from app.images.image_classification import ImageClassifier
+from app.images.image_logic import check_duplicate_image
 from app.s3 import add_obj_to_bucket, check_file_exists
 from app.users.user_deps import login_dependency
 from app.users.user_schemas import AuthUser
@@ -932,3 +933,180 @@ async def test_delete_invalid_images_route_enqueues_cleanup_job(
         batch_id=batch_id,
         object_names=[key],
     )
+
+
+# ─── delete_task_imagery ───────────────────────────────────────────────────
+
+
+async def _create_task(db, project_id, task_id, user_id, index=1):
+    async with db.cursor() as cur:
+        await cur.execute(
+            """
+            INSERT INTO tasks
+                (id, project_id, project_task_index, outline,
+                 total_image_uploaded, assets_url, odm_task_uuid)
+            VALUES (%s, %s, %s, %s, 1, 'https://example.invalid/a.zip', 'odm-1')
+            """,
+            (task_id, project_id, index, wkblib.dumps(box(0, 0, 1, 1), hex=True)),
+        )
+        await cur.execute(
+            """
+            INSERT INTO task_events
+                (event_id, project_id, task_id, user_id, state, comment,
+                 updated_at, created_at)
+            VALUES (gen_random_uuid(), %s, %s, %s, 'IMAGE_PROCESSING_STARTED',
+                    'started', now(), now())
+            """,
+            (project_id, task_id, user_id),
+        )
+
+
+async def _latest_task_state(db, task_id):
+    async with db.cursor() as cur:
+        await cur.execute(
+            """
+            SELECT state::text FROM task_events
+            WHERE task_id = %s ORDER BY created_at DESC LIMIT 1
+            """,
+            (task_id,),
+        )
+        return (await cur.fetchone())[0]
+
+
+@pytest.mark.asyncio
+async def test_delete_task_imagery_resets_task_for_reupload(
+    client, db, create_test_project, auth_user
+):
+    project_id = uuid.UUID(create_test_project)
+    batch_id = uuid.uuid4()
+    task_id, other_task_id = uuid.uuid4(), uuid.uuid4()
+    await _create_task(db, project_id, task_id, auth_user.id)
+    await _create_task(db, project_id, other_task_id, auth_user.id, index=2)
+
+    key = f"projects/{project_id}/user-uploads/{batch_id}/a.jpg"
+    other_key = f"projects/{project_id}/user-uploads/{batch_id}/b.jpg"
+    odm_key = f"projects/{project_id}/{task_id}/odm/odm_orthophoto/odm_orthophoto.tif"
+    for name in (key, other_key, odm_key):
+        _upload_test_object(name, b"img")
+    image_ids = []
+    for filename, status, image_task in (
+        ("a.jpg", "assigned", task_id),
+        # A duplicate upload of a.jpg points at the same object.
+        ("a-again.jpg", "duplicate", None),
+    ):
+        image_ids.append(
+            await _insert_batch_image(
+                db,
+                project_id=project_id,
+                batch_id=batch_id,
+                uploaded_by=auth_user.id,
+                filename=filename,
+                s3_key=key,
+                thumbnail_url="",
+                status=status,
+                task_id=image_task,
+            )
+        )
+    await _insert_batch_image(
+        db,
+        project_id=project_id,
+        batch_id=batch_id,
+        uploaded_by=auth_user.id,
+        filename="b.jpg",
+        s3_key=other_key,
+        thumbnail_url="",
+        status="assigned",
+        task_id=other_task_id,
+    )
+    md5 = uuid.uuid4().hex
+    async with db.cursor() as cur:
+        await cur.execute(
+            "UPDATE project_images SET hash_md5 = %s WHERE id = ANY(%s)",
+            (md5, [str(i) for i in image_ids]),
+        )
+    await db.commit()
+
+    response = await client.delete(
+        f"/api/projects/{project_id}/tasks/{task_id}/imagery/"
+    )
+
+    assert response.status_code == 200
+    assert response.json()["deleted_count"] == 2
+    assert not check_file_exists(settings.S3_BUCKET_NAME, key)
+    assert not check_file_exists(settings.S3_BUCKET_NAME, odm_key)
+    assert check_file_exists(settings.S3_BUCKET_NAME, other_key)
+    assert await check_duplicate_image(db, project_id, md5) is None
+    assert await _latest_task_state(db, task_id) == "FULLY_FLOWN"
+    assert await _latest_task_state(db, other_task_id) == "IMAGE_PROCESSING_STARTED"
+    async with db.cursor() as cur:
+        await cur.execute(
+            """
+            SELECT total_image_uploaded, assets_url, odm_task_uuid
+            FROM tasks WHERE id = %s
+            """,
+            (task_id,),
+        )
+        assert await cur.fetchone() == (0, None, None)
+
+
+@pytest.mark.asyncio
+async def test_delete_task_imagery_forbidden_for_non_creator(
+    app, client, db, create_test_project, auth_user
+):
+    project_id = uuid.UUID(create_test_project)
+    task_id = uuid.uuid4()
+    await _create_task(db, project_id, task_id, auth_user.id)
+    await db.commit()
+
+    app.dependency_overrides[login_dependency] = lambda: AuthUser(
+        id="999999999999999999999",
+        email="outsider@example.org",
+        name="outsider",
+        profile_img="",
+        role=UserRole.DRONE_PILOT.name,
+        is_superuser=False,
+    )
+    try:
+        response = await client.delete(
+            f"/api/projects/{project_id}/tasks/{task_id}/imagery/"
+        )
+    finally:
+        app.dependency_overrides[login_dependency] = lambda: auth_user
+
+    assert response.status_code == 403
+    assert await _latest_task_state(db, task_id) == "IMAGE_PROCESSING_STARTED"
+
+
+@pytest.mark.asyncio
+async def test_delete_task_imagery_keeps_task_when_storage_fails(
+    client, db, create_test_project, auth_user, monkeypatch
+):
+    project_id = uuid.UUID(create_test_project)
+    task_id = uuid.uuid4()
+    await _create_task(db, project_id, task_id, auth_user.id)
+    key = f"projects/{project_id}/user-uploads/{uuid.uuid4()}/a.jpg"
+    _upload_test_object(key, b"img")
+    await _insert_batch_image(
+        db,
+        project_id=project_id,
+        batch_id=uuid.uuid4(),
+        uploaded_by=auth_user.id,
+        filename="a.jpg",
+        s3_key=key,
+        thumbnail_url="",
+        status="assigned",
+        task_id=task_id,
+    )
+    await db.commit()
+    monkeypatch.setattr(
+        "app.images.image_classification.delete_objects",
+        lambda _bucket, keys: set(keys),
+    )
+
+    response = await client.delete(
+        f"/api/projects/{project_id}/tasks/{task_id}/imagery/"
+    )
+
+    assert response.status_code == 409
+    assert await _latest_task_state(db, task_id) == "IMAGE_PROCESSING_STARTED"
+    assert check_file_exists(settings.S3_BUCKET_NAME, key)

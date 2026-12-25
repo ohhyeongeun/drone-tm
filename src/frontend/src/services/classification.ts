@@ -410,6 +410,16 @@ export const deleteTaskImage = async (
 };
 
 /**
+ * Delete all imagery and ODM outputs for a task and reset it to FULLY_FLOWN.
+ */
+export const deleteTaskImagery = async (projectId: string, taskId: string) => {
+  const response = await authenticated(api).delete(
+    `/projects/${projectId}/tasks/${taskId}/imagery/`,
+  );
+  return response.data;
+};
+
+/**
  * Delete all invalid/unmatched images for a project (rejected, invalid_exif, unmatched, duplicate)
  */
 export const deleteInvalidImages = async (
