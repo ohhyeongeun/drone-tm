@@ -3,8 +3,7 @@ name: Test Backend
 on:
   push:
     branches:
-      - main
-      - dev
+      - ci/slim969-tests
     paths:
       - "src/backend/**"
       - "tasks/test/**"
@@ -29,3 +28,23 @@ jobs:
       environment: "test"
       command: "test backend"
     secrets: inherit
+
+  new-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: extractions/setup-just@v4
+        with:
+          just-version: 1.50.0
+      - name: Create .env file
+        run: |
+          curl -fsSL https://github.com/a8m/envsubst/releases/download/v1.2.0/envsubst-Linux-x86_64 -o envsubst
+          chmod +x envsubst
+          TAG_OVERRIDE=ci-dev ./envsubst < .env.example > .env
+          echo "TAG_OVERRIDE=ci-dev" >> .env
+      - run: docker compose -f compose.test.yaml build backend
+      - run: docker compose -f compose.test.yaml run --rm s3-init
+      - run: docker compose -f compose.test.yaml up --detach --wait backend arq-worker
+      - run: docker compose -f compose.test.yaml exec -T backend pytest -v tests/test_batch_delete.py
+      - if: failure()
+        run: docker compose -f compose.test.yaml logs backend --tail=80
