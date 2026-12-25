@@ -16,6 +16,7 @@ import DescriptionBoxComponent from "./DescriptionComponent";
 import QuestionBox from "../QuestionBox";
 import UploadsInformation from "../UploadsInformation";
 import ProgressBar from "./ProgressBar";
+import DeleteTaskImagerySection from "./DeleteTaskImagerySection";
 import ManualOverrideSection from "./ManualOverrideSection";
 
 const DescriptionBox = () => {
@@ -331,6 +332,15 @@ const DescriptionBox = () => {
           )}
         </div>
       )}
+
+      <DeleteTaskImagerySection
+        projectSlug={projectSlug || ""}
+        projectId={projectId || ""}
+        taskId={taskId || ""}
+        currentState={taskAssetsInformation?.state}
+        imageCount={taskAssetsInformation?.image_count ?? 0}
+        hasAssets={hasAssets}
+      />
 
       <ManualOverrideSection
         projectSlug={projectSlug || ""}

@@ -338,3 +338,172 @@ async def test_unlock_already_unlocked_task_raises(monkeypatch):
         )
 
     assert exc_info.value.status_code == 400
+
+
+class _FakeCursor:
+    def __init__(self, responses, executed):
+        self._responses = responses
+        self._executed = executed
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    async def execute(self, sql, params=None):
+        self._executed.append((sql, params))
+
+    async def fetchone(self):
+        return self._responses.pop(0) if self._responses else None
+
+    async def fetchall(self):
+        return self._responses.pop(0) if self._responses else []
+
+
+class _FakeDB:
+    def __init__(self, responses):
+        self._responses = list(responses)
+        self.executed = []
+        self.committed = False
+
+    def cursor(self, row_factory=None):
+        return _FakeCursor(self._responses, self.executed)
+
+    async def commit(self):
+        self.committed = True
+
+
+@pytest.mark.asyncio
+async def test_reset_task_imagery_and_outputs_allows_processing_task(monkeypatch):
+    """Deleting imagery/ODM outputs while IMAGE_PROCESSING_STARTED should NOT
+    block, should clear task ODM/image fields, sweep the ODM prefix, and insert
+    a FULLY_FLOWN event preserving the pilot's user_id."""
+    project_id = uuid.uuid4()
+    task_id = uuid.uuid4()
+    img_id = uuid.uuid4()
+
+    image_rows = [
+        {
+            "id": img_id,
+            "s3_key": f"projects/{project_id}/{task_id}/images/a.jpg",
+            "thumbnail_url": f"projects/{project_id}/{task_id}/images/thumbs/a.jpg",
+            "status": "assigned",
+        }
+    ]
+    fake_db = _FakeDB(
+        [
+            {"id": task_id},  # task exists
+            {"state": State.IMAGE_PROCESSING_STARTED.name, "user_id": "pilot-1"},
+            image_rows,
+            {"project_id": project_id, "task_id": task_id, "state": "FULLY_FLOWN"},
+        ]
+    )
+
+    deleted_prefixes = []
+
+    def fake_delete_by_prefix(_bucket, prefix):
+        deleted_prefixes.append(prefix)
+        return 7
+
+    async def fake_delete_images(_db, rows):
+        assert rows == image_rows
+        return (1, 0, 2)
+
+    from app.images import image_classification
+
+    monkeypatch.setattr(
+        image_classification.ImageClassifier, "_delete_images", fake_delete_images
+    )
+    monkeypatch.setattr(task_logic, "delete_objects_by_prefix", fake_delete_by_prefix)
+
+    result = await task_logic.reset_task_imagery_and_outputs(
+        db=fake_db,
+        project_id=project_id,
+        task_id=task_id,
+        actor_user_id="admin-1",
+        actor_name="Admin User",
+        updated_at=datetime.now(timezone.utc),
+    )
+
+    assert result == {
+        "task_id": str(task_id),
+        "project_id": str(project_id),
+        "state": State.FULLY_FLOWN.name,
+        "deleted_images": 1,
+        "deleted_image_s3_objects": 2,
+        "deleted_odm_s3_objects": 7,
+    }
+    assert deleted_prefixes == [f"projects/{project_id}/{task_id}/odm/"]
+    assert fake_db.committed is True
+
+    update_sql = fake_db.executed[-2][0]
+    assert "assets_url = NULL" in update_sql
+    assert "total_image_uploaded = 0" in update_sql
+    assert "odm_task_uuid = NULL" in update_sql
+    assert "odm_endpoint_used = NULL" in update_sql
+
+    event_params = fake_db.executed[-1][1]
+    assert event_params["state"] == State.FULLY_FLOWN.name
+    assert event_params["user_id"] == "pilot-1"
+    assert "IMAGE_PROCESSING_STARTED" in event_params["comment"]
+    assert "FULLY_FLOWN" in event_params["comment"]
+    assert not task_logic._is_revert_comment(event_params["comment"])
+
+
+@pytest.mark.asyncio
+async def test_reset_task_imagery_and_outputs_task_not_found():
+    fake_db = _FakeDB([None])
+    with pytest.raises(HTTPException) as exc_info:
+        await task_logic.reset_task_imagery_and_outputs(
+            db=fake_db,
+            project_id=uuid.uuid4(),
+            task_id=uuid.uuid4(),
+            actor_user_id="admin-1",
+            actor_name="Admin User",
+            updated_at=datetime.now(timezone.utc),
+        )
+    assert exc_info.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_reset_task_imagery_and_outputs_fails_closed_on_image_s3_error(
+    monkeypatch,
+):
+    project_id = uuid.uuid4()
+    task_id = uuid.uuid4()
+    fake_db = _FakeDB(
+        [
+            {"id": task_id},
+            {"state": State.HAS_IMAGERY.name, "user_id": "pilot-1"},
+            [
+                {
+                    "id": uuid.uuid4(),
+                    "s3_key": "k",
+                    "thumbnail_url": None,
+                    "status": "assigned",
+                }
+            ],
+        ]
+    )
+
+    async def fake_delete_images(_db, _rows):
+        return (0, 1, 0)
+
+    from app.images import image_classification
+
+    monkeypatch.setattr(
+        image_classification.ImageClassifier, "_delete_images", fake_delete_images
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await task_logic.reset_task_imagery_and_outputs(
+            db=fake_db,
+            project_id=project_id,
+            task_id=task_id,
+            actor_user_id="admin-1",
+            actor_name="Admin User",
+            updated_at=datetime.now(timezone.utc),
+        )
+    assert exc_info.value.status_code == 502
+    assert fake_db.committed is False
