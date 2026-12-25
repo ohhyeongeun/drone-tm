@@ -6,6 +6,7 @@ from datetime import datetime
 
 from app.config import settings
 from app.db.enums import EventType, HTTPStatus, State, UserRole
+from app.s3 import delete_objects_by_prefix
 from app.tasks.task_schemas import NewEvent, TaskStats
 from app.users.user_schemas import AuthUser, DbUser
 from app.utils import (
@@ -14,6 +15,7 @@ from app.utils import (
     send_notification_email,
 )
 from fastapi import BackgroundTasks, HTTPException
+from fastapi.concurrency import run_in_threadpool
 from psycopg import Connection
 from psycopg.rows import class_row, dict_row
 
@@ -369,6 +371,156 @@ async def manual_override_task_state(
             },
         )
         return await cur.fetchone()
+
+
+async def reset_task_imagery_and_outputs(
+    db: Connection,
+    project_id: uuid.UUID,
+    task_id: uuid.UUID,
+    actor_user_id: str,
+    actor_name: str,
+    updated_at: datetime,
+) -> dict:
+    """Delete a task's uploaded images and ODM outputs, then reset to FULLY_FLOWN.
+
+    Intentionally does NOT block when processing is in progress (letting an
+    in-flight ScaleODM job fail during image download is acceptable for v1).
+    ScaleODM job cancellation POST requests are out of scope for v1.
+
+    Clears ``odm_task_uuid`` and ``odm_endpoint_used`` so late webhooks or
+    reconciliation ticks for the abandoned job cannot overwrite the reset state.
+    The task_events comment uses a distinct prefix from ``revert_task_state``
+    so successive-revert walk-back does not mistake a reset for a revert.
+    """
+    from app.images.image_classification import ImageClassifier
+
+    async with db.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT id
+            FROM tasks
+            WHERE id = %(task_id)s AND project_id = %(project_id)s
+            """,
+            {"task_id": str(task_id), "project_id": str(project_id)},
+        )
+        if not await cur.fetchone():
+            raise HTTPException(
+                status_code=HTTPStatus.NOT_FOUND, detail="Task not found"
+            )
+
+        await cur.execute(
+            """
+            SELECT state::text AS state, user_id
+            FROM task_events
+            WHERE project_id = %(project_id)s AND task_id = %(task_id)s
+            ORDER BY created_at DESC
+            LIMIT 1
+            """,
+            {"project_id": str(project_id), "task_id": str(task_id)},
+        )
+        latest = await cur.fetchone()
+        prev_state = latest["state"] if latest else State.UNLOCKED.name
+        target_user_id = latest["user_id"] if latest else actor_user_id
+
+        await cur.execute(
+            """
+            SELECT id, s3_key, thumbnail_url, status
+            FROM project_images
+            WHERE project_id = %(project_id)s AND task_id = %(task_id)s
+            """,
+            {"project_id": str(project_id), "task_id": str(task_id)},
+        )
+        image_rows = await cur.fetchall()
+
+    deleted_images = 0
+    failed_images = 0
+    deleted_image_s3_objects = 0
+    if image_rows:
+        (
+            deleted_images,
+            failed_images,
+            deleted_image_s3_objects,
+        ) = await ImageClassifier._delete_images(db, image_rows)
+        if failed_images:
+            log.error(
+                "Task %s in project %s: %d image(s) kept due to S3 deletion failures",
+                task_id,
+                project_id,
+                failed_images,
+            )
+            raise HTTPException(
+                status_code=HTTPStatus.BAD_GATEWAY,
+                detail=(
+                    f"Failed to delete storage objects for {failed_images} image(s); "
+                    "task was not reset."
+                ),
+            )
+
+    odm_prefix = f"projects/{project_id}/{task_id}/odm/"
+    deleted_odm_s3_objects = 0
+    try:
+        deleted_odm_s3_objects = await run_in_threadpool(
+            delete_objects_by_prefix, settings.S3_BUCKET_NAME, odm_prefix
+        )
+    except Exception as e:
+        log.error(
+            "ODM S3 cleanup failed at %s for task %s in project %s: %s",
+            odm_prefix,
+            task_id,
+            project_id,
+            e,
+        )
+
+    async with db.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            UPDATE tasks
+            SET assets_url = NULL,
+                total_image_uploaded = 0,
+                odm_task_uuid = NULL,
+                odm_endpoint_used = NULL
+            WHERE id = %(task_id)s AND project_id = %(project_id)s
+            """,
+            {"task_id": str(task_id), "project_id": str(project_id)},
+        )
+        await cur.execute(
+            """
+            INSERT INTO task_events (event_id, project_id, task_id, user_id, state, comment, updated_at, created_at)
+            VALUES (gen_random_uuid(), %(project_id)s, %(task_id)s, %(user_id)s, %(state)s, %(comment)s, %(updated_at)s, now())
+            RETURNING project_id, task_id, state, comment;
+            """,
+            {
+                "project_id": str(project_id),
+                "task_id": str(task_id),
+                "user_id": str(target_user_id),
+                "state": State.FULLY_FLOWN.name,
+                "comment": (
+                    f"Task imagery and ODM outputs deleted; task reset from "
+                    f"{prev_state} to {State.FULLY_FLOWN.name} by {actor_name}."
+                ),
+                "updated_at": updated_at,
+            },
+        )
+    await db.commit()
+
+    log.info(
+        "Reset task %s in project %s to %s (deleted_images=%d, image_s3=%d, odm_s3=%d)",
+        task_id,
+        project_id,
+        State.FULLY_FLOWN.name,
+        deleted_images,
+        deleted_image_s3_objects,
+        deleted_odm_s3_objects,
+    )
+
+    return {
+        "task_id": str(task_id),
+        "project_id": str(project_id),
+        "state": State.FULLY_FLOWN.name,
+        "deleted_images": deleted_images,
+        "deleted_image_s3_objects": deleted_image_s3_objects,
+        "deleted_odm_s3_objects": deleted_odm_s3_objects,
+    }
 
 
 async def update_task_state_system(
